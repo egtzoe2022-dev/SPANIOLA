@@ -1,0 +1,31 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.*
+
+# Next.js build output
+.next/
+out/
+build/
+dist-mobile/
+
+# Embedded PostgreSQL data
+.pgdata/
+.pgdata-lite/
+
+# Environment variables (keep secrets local)
+.env
+.env.local
+.env.*.local
+
+# Capacitor generated native folders (built in CI)
+android/
+ios/
+
+# Misc / logs / OS
+*.tsbuildinfo
+npm-debug.log*
+.DS_Store
+Thumbs.db
+
+SPANIOLA/

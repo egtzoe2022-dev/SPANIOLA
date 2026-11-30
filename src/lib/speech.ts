@@ -1,0 +1,622 @@
+import { getSavedCharacter, type CharacterId } from "@/lib/character";
+import type { TtsEnginePreference } from "@/lib/orpheus";
+
+export type SpeechTarget = "es-AR" | "es-ES" | "en-US" | "ar-SA";
+
+export type VoiceStatus = {
+  supported: boolean;
+  hasRioplatense: boolean;
+  hasNaturalVoice: boolean;
+  activeLang: string | null;
+  voiceName: string | null;
+  characterGender: CharacterId;
+  orpheusConfigured: boolean;
+  elevenLabsConfigured: boolean;
+  orpheusProvider: string;
+};
+
+export type TtsBackendStatus = {
+  configured: boolean;
+  activeProvider: string;
+  providers: {
+    orpheus: { configured: boolean; provider: string; model: string; voices: { boy: string; girl: string } };
+    elevenlabs: { configured: boolean; model: string; voices: { boy: string; girl: string } };
+  };
+};
+
+const TTS_CACHE = "martinto-tts-audio-v1";
+const ENGINE_PREF_KEY = "martinto:tts-engine:v1";
+let unlocked = false;
+let keepAliveTimer: number | null = null;
+let sequenceToken = 0;
+let activeAudio: HTMLAudioElement | null = null;
+let activeAudioUrl: string | null = null;
+let cachedBackendStatus: TtsBackendStatus | null = null;
+let statusPromise: Promise<TtsBackendStatus> | null = null;
+
+const MALE_VOICE_HINTS = [
+  "pablo", "tomas", "tomás", "mateo", "diego", "alvaro", "álvaro", "raul", "raúl",
+  "jorge", "juan", "carlos", "enrique", "emiliano", "gonzalo", "alonso", "arnau",
+  "dario", "darío", "federico", "javier", "julio", "manuel", "mario", "miguel",
+  "nestor", "néstor", "pelayo", "ramiro", "ricardo", "santiago", "saul", "saúl",
+  "teo", "male", "man", "guy", "hombre", "varon", "varón", "chico", "niño",
+  "masculine", "david", "mark", "george", "andrew", "hamed", "naayf", "tariq",
+  "bassel", "hamdan",
+];
+
+const FEMALE_VOICE_HINTS = [
+  "elena", "sabina", "helena", "laura", "camila", "sofia", "sofía", "monica", "mónica",
+  "paulina", "paloma", "maria", "maría", "valeria", "catalina", "salome", "salomé",
+  "dalia", "zariyah", "rana", "laila", "female", "woman", "mujer", "chica", "niña",
+  "feminine", "zira", "elvira", "carlota", "margarita", "victoria", "paola", "karina",
+  "belkys", "tania", "francisca", "abril", "lupe", "estrella", "irene", "mia", "mía",
+  "zaira", "rosa", "conchita", "lucia", "lucía", "carmen", "penelope", "penélope",
+  "alba", "jimena", "raquel", "ximena", "estados unidos", "united states",
+  "samantha", "aria", "jenny",
+];
+
+export function isFemaleVoice(voice: SpeechSynthesisVoice | null): boolean {
+  if (!voice) return false;
+  const name = voice.name.toLowerCase();
+  if (name === "google español") return false;
+  return FEMALE_VOICE_HINTS.some((h) => name.includes(h));
+}
+
+export function isMaleVoice(voice: SpeechSynthesisVoice | null): boolean {
+  if (!voice) return false;
+  const name = voice.name.toLowerCase();
+  if (name === "google español") return true;
+  return MALE_VOICE_HINTS.some((h) => name.includes(h));
+}
+
+export function getPreferredTtsEngine(): TtsEnginePreference {
+  if (typeof window === "undefined") return "auto";
+  try {
+    const val = window.localStorage.getItem(ENGINE_PREF_KEY);
+    if (val === "auto" || val === "orpheus" || val === "elevenlabs" || val === "device") return val;
+  } catch {
+    // Ignore storage access failure
+  }
+  return "auto";
+}
+
+export function setPreferredTtsEngine(engine: TtsEnginePreference): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(ENGINE_PREF_KEY, engine);
+  } catch {
+    // Ignore storage access failure
+  }
+}
+
+function clearKeepAlive() {
+  if (keepAliveTimer !== null && typeof window !== "undefined") {
+    window.clearInterval(keepAliveTimer);
+    keepAliveTimer = null;
+  }
+}
+
+function stopHtmlAudio() {
+  if (activeAudio) {
+    try {
+      activeAudio.pause();
+      activeAudio.src = "";
+    } catch {
+      // Ignore cleanup error
+    }
+    activeAudio = null;
+  }
+  if (activeAudioUrl) {
+    try {
+      URL.revokeObjectURL(activeAudioUrl);
+    } catch {
+      // Ignore revoke error
+    }
+    activeAudioUrl = null;
+  }
+}
+
+export async function fetchTtsStatus(force = false): Promise<TtsBackendStatus> {
+  if (!force && cachedBackendStatus) return cachedBackendStatus;
+  if (!force && statusPromise) return statusPromise;
+  const fallback: TtsBackendStatus = {
+    configured: false,
+    activeProvider: "none",
+    providers: {
+      orpheus: { configured: false, provider: "none", model: "orpheus-3b-spanish-ft", voices: { boy: "leo", girl: "tara" } },
+      elevenlabs: { configured: false, model: "eleven_multilingual_v2", voices: { boy: "ErXwobaYiN019PkySvjV", girl: "EXAVITQu4vr4xnSDxMaL" } },
+    },
+  };
+  if (typeof window === "undefined") return fallback;
+
+  statusPromise = fetch("/api/tts", { cache: "no-store" })
+    .then(async (r) => {
+      if (!r.ok) return fallback;
+      const data = (await r.json()) as TtsBackendStatus;
+      cachedBackendStatus = data;
+      return data;
+    })
+    .catch(() => fallback)
+    .finally(() => {
+      statusPromise = null;
+    });
+
+  return statusPromise;
+}
+
+function neuralCacheKey(engine: TtsEnginePreference, gender: CharacterId, text: string): string {
+  const clean = text.replace(/\s+/g, " ").trim().slice(0, 180);
+  return `/__tts/${engine}/${gender}/${encodeURIComponent(clean)}`;
+}
+
+async function playAudioBlob(
+  blob: Blob,
+  token: number,
+  rate: number,
+  onEnd?: () => void,
+  onError?: () => void,
+): Promise<boolean> {
+  if (token !== sequenceToken || typeof window === "undefined") return false;
+  stopHtmlAudio();
+  const url = URL.createObjectURL(blob);
+  const audio = new Audio(url);
+  audio.playbackRate = Math.min(1.35, Math.max(0.7, rate));
+  activeAudio = audio;
+  activeAudioUrl = url;
+
+  return new Promise<boolean>((resolve) => {
+    audio.onended = () => {
+      stopHtmlAudio();
+      onEnd?.();
+      resolve(true);
+    };
+    audio.onerror = () => {
+      stopHtmlAudio();
+      onError?.();
+      resolve(false);
+    };
+    audio.play().catch(() => {
+      stopHtmlAudio();
+      resolve(false);
+    });
+  });
+}
+
+async function tryPlayNeuralTts(
+  text: string,
+  gender: CharacterId,
+  rate: number,
+  token: number,
+  onEnd?: () => void,
+  onError?: () => void,
+): Promise<boolean> {
+  if (typeof window === "undefined") return false;
+  const preferredEngine = getPreferredTtsEngine();
+  if (preferredEngine === "device") return false;
+
+  const key = neuralCacheKey(preferredEngine, gender, text);
+
+  // 1. Offline-first Cache Storage lookup for previously generated Orpheus / ElevenLabs clips
+  if ("caches" in window) {
+    try {
+      const cache = await window.caches.open(TTS_CACHE);
+      const cached = await cache.match(key);
+      if (cached) {
+        const blob = await cached.blob();
+        if (blob.size > 200) {
+          const ok = await playAudioBlob(blob, token, rate, onEnd, onError);
+          if (ok) return true;
+        }
+      }
+    } catch {
+      // Cache unavailable
+    }
+  }
+
+  // 2. Online neural generation via /api/tts when configured
+  const status = await fetchTtsStatus();
+  if (gender === "boy" && status.activeProvider === "cloud-neural" && preferredEngine === "auto") {
+    return false; // Use device male voice instead of cloud female voice
+  }
+  const engineReady =
+    preferredEngine === "elevenlabs"
+      ? status.providers.elevenlabs.configured
+      : preferredEngine === "orpheus"
+        ? status.providers.orpheus.configured
+        : status.configured;
+  if (!engineReady || !navigator.onLine || token !== sequenceToken) return false;
+
+  try {
+    const res = await fetch("/api/tts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, gender, preferredEngine, speed: rate }),
+    });
+    if (!res.ok || token !== sequenceToken) return false;
+    const contentType = res.headers.get("content-type") || "audio/mpeg";
+    if (!contentType.includes("audio") && !contentType.includes("octet-stream")) return false;
+    const buf = await res.arrayBuffer();
+    if (buf.byteLength < 200 || token !== sequenceToken) return false;
+
+    const blob = new Blob([buf], { type: contentType });
+    if ("caches" in window) {
+      try {
+        const cache = await window.caches.open(TTS_CACHE);
+        await cache.put(key, new Response(blob, { headers: { "Content-Type": contentType } }));
+      } catch {
+        // Ignore cache storage error
+      }
+    }
+    return await playAudioBlob(blob, token, rate, onEnd, onError);
+  } catch {
+    return false;
+  }
+}
+
+export function unlockSpeech(): void {
+  if (unlocked || typeof window === "undefined" || !("speechSynthesis" in window)) return;
+  try {
+    const synth = window.speechSynthesis;
+    const u = new SpeechSynthesisUtterance(" ");
+    u.volume = 0;
+    u.rate = 2;
+    synth.speak(u);
+    unlocked = true;
+  } catch {
+    // Ignore restricted audio state
+  }
+}
+
+export function listVoices(): SpeechSynthesisVoice[] {
+  if (typeof window === "undefined" || !("speechSynthesis" in window)) return [];
+  return window.speechSynthesis.getVoices() ?? [];
+}
+
+function voiceQualityScore(
+  voice: SpeechSynthesisVoice,
+  target: SpeechTarget,
+  preferRioplatense: boolean,
+  gender: CharacterId,
+): number {
+  const lang = voice.lang.replace("_", "-").toLowerCase();
+  const name = voice.name.toLowerCase();
+  let score = 0;
+
+  if (target.startsWith("es")) {
+    if (preferRioplatense) {
+      if (lang.startsWith("es-ar")) score += 60;
+      else if (lang.startsWith("es-uy")) score += 52;
+      else if (lang.startsWith("es-419") || lang.startsWith("es-mx")) score += 38;
+      else if (lang.startsWith("es-es")) score += 28;
+      else if (lang.startsWith("es")) score += 18;
+      else return -1;
+    } else {
+      if (lang.startsWith("es-es")) score += 50;
+      else if (lang.startsWith("es-ar")) score += 35;
+      else if (lang.startsWith("es")) score += 20;
+      else return -1;
+    }
+  } else {
+    const base = target.split("-")[0].toLowerCase();
+    if (lang === target.toLowerCase()) score += 50;
+    else if (lang.startsWith(base)) score += 35;
+    else return -1;
+  }
+
+  if (name.includes("natural") || name.includes("neural") || name.includes("online")) score += 45;
+  if (name.includes("google")) score += 32;
+  if (name.includes("enhanced") || name.includes("premium") || name.includes("siri")) score += 26;
+  if (!voice.localService) score += 10;
+
+  const female = isFemaleVoice(voice);
+  const male = isMaleVoice(voice);
+
+  if (gender === "girl") {
+    if (female) score += 220;
+    if (male) score -= 650;
+  } else {
+    if (male) score += 220;
+    if (female) score -= 650;
+  }
+
+  return score;
+}
+
+export function pickVoiceForLang(
+  target: SpeechTarget,
+  preferRioplatense = true,
+  gender?: CharacterId,
+): SpeechSynthesisVoice | null {
+  const voices = listVoices();
+  if (!voices.length) return null;
+  const activeGender = gender ?? getSavedCharacter() ?? "girl";
+
+  let best: SpeechSynthesisVoice | null = null;
+  let bestScore = -1;
+  for (const v of voices) {
+    const s = voiceQualityScore(v, target, preferRioplatense, activeGender);
+    if (s > bestScore) {
+      bestScore = s;
+      best = v;
+    }
+  }
+  return best;
+}
+
+export function getSpanishVoiceStatus(preferRioplatense = true, gender?: CharacterId): VoiceStatus {
+  const activeGender = gender ?? getSavedCharacter() ?? "girl";
+  const st = cachedBackendStatus;
+  if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+    return {
+      supported: false,
+      hasRioplatense: false,
+      hasNaturalVoice: false,
+      activeLang: null,
+      voiceName: null,
+      characterGender: activeGender,
+      orpheusConfigured: Boolean(st?.providers.orpheus.configured),
+      elevenLabsConfigured: Boolean(st?.providers.elevenlabs.configured),
+      orpheusProvider: st?.providers.orpheus.provider ?? "none",
+    };
+  }
+  const voices = listVoices();
+  const hasRioplatense = voices.some((v) => {
+    const l = v.lang.replace("_", "-").toLowerCase();
+    return l.startsWith("es-ar") || l.startsWith("es-uy");
+  });
+  const selected = pickVoiceForLang("es-AR", preferRioplatense, activeGender);
+  const nameLower = selected?.name.toLowerCase() ?? "";
+  const hasNaturalVoice = Boolean(
+    selected &&
+      (nameLower.includes("natural") ||
+        nameLower.includes("neural") ||
+        nameLower.includes("google") ||
+        nameLower.includes("enhanced") ||
+        !selected.localService),
+  );
+  return {
+    supported: true,
+    hasRioplatense,
+    hasNaturalVoice,
+    activeLang: selected?.lang ?? null,
+    voiceName: selected?.name ?? null,
+    characterGender: activeGender,
+    orpheusConfigured: Boolean(st?.providers.orpheus.configured),
+    elevenLabsConfigured: Boolean(st?.providers.elevenlabs.configured),
+    orpheusProvider: st?.providers.orpheus.provider ?? "none",
+  };
+}
+
+export function stopSpeaking(): void {
+  sequenceToken++;
+  clearKeepAlive();
+  stopHtmlAudio();
+  if (typeof window !== "undefined" && "speechSynthesis" in window) {
+    try {
+      window.speechSynthesis.cancel();
+    } catch {
+      // Ignore synthesis cancel failures
+    }
+  }
+}
+
+function chunkSpeechText(text: string): string[] {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (clean.length <= 130) return [clean];
+  const parts = clean.match(/[^.!?؟؛]+[.!?؟؛]*/g) ?? [clean];
+  const merged: string[] = [];
+  let buf = "";
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    if ((buf + " " + trimmed).trim().length <= 140) {
+      buf = (buf + " " + trimmed).trim();
+    } else {
+      if (buf) merged.push(buf);
+      buf = trimmed;
+    }
+  }
+  if (buf) merged.push(buf);
+  return merged.length ? merged : [clean];
+}
+
+function speakViaWebSpeech(
+  text: string,
+  token: number,
+  options: {
+    lang: SpeechTarget;
+    rate: number;
+    preferRioplatense: boolean;
+    gender: CharacterId;
+    onEnd?: () => void;
+    onError?: () => void;
+  },
+  wasActive: boolean,
+): boolean {
+  if (typeof window === "undefined" || !("speechSynthesis" in window) || !text.trim()) {
+    options.onEnd?.();
+    return false;
+  }
+  const synth = window.speechSynthesis;
+  const pitch = options.gender === "boy" ? 0.93 : 1.07;
+  const chunks = chunkSpeechText(text);
+
+  const speakChunk = (idx: number) => {
+    if (token !== sequenceToken) return;
+    if (idx >= chunks.length) {
+      clearKeepAlive();
+      options.onEnd?.();
+      return;
+    }
+    const chunkText = chunks[idx];
+    const utterance = new SpeechSynthesisUtterance(chunkText);
+    const voice = pickVoiceForLang(options.lang, options.preferRioplatense, options.gender);
+    if (voice) {
+      utterance.voice = voice;
+      utterance.lang = voice.lang;
+    } else {
+      utterance.lang = options.lang;
+    }
+    utterance.rate = options.rate;
+    const isActuallyFemale = isFemaleVoice(voice);
+    const isActuallyMale = isMaleVoice(voice);
+    const computedPitch =
+      options.gender === "boy"
+        ? (isActuallyMale ? 0.9 : 0.72)
+        : (isActuallyFemale ? 1.15 : 1.38);
+    utterance.pitch = options.lang.startsWith("es") ? computedPitch : 1.0;
+
+    let done = false;
+    const finishChunk = (isErr = false) => {
+      if (done || token !== sequenceToken) return;
+      done = true;
+      window.clearTimeout(watchdog);
+      if (isErr) {
+        clearKeepAlive();
+        options.onError?.();
+        return;
+      }
+      if (idx + 1 < chunks.length) {
+        window.setTimeout(() => speakChunk(idx + 1), 65);
+      } else {
+        clearKeepAlive();
+        options.onEnd?.();
+      }
+    };
+
+    const estimatedMs = Math.min(20000, Math.max(3000, Math.round((chunkText.length * 95) / (utterance.rate || 1)) + 1600));
+    const watchdog = window.setTimeout(() => finishChunk(false), estimatedMs);
+
+    utterance.onend = () => finishChunk(false);
+    utterance.onerror = () => finishChunk(true);
+
+    if (idx === 0) {
+      keepAliveTimer = window.setInterval(() => {
+        try {
+          if (!synth.speaking) clearKeepAlive();
+          else if (synth.paused) synth.resume();
+        } catch {
+          clearKeepAlive();
+        }
+      }, 4500);
+    }
+
+    synth.speak(utterance);
+  };
+
+  if (wasActive) {
+    window.setTimeout(() => speakChunk(0), 95);
+  } else {
+    speakChunk(0);
+  }
+  return true;
+}
+
+export function speakText(
+  text: string,
+  options: {
+    lang?: SpeechTarget;
+    rate?: number;
+    preferRioplatense?: boolean;
+    gender?: CharacterId;
+    onEnd?: () => void;
+    onError?: () => void;
+  } = {},
+): boolean {
+  if (typeof window === "undefined" || !text.trim()) {
+    options.onEnd?.();
+    return false;
+  }
+  const targetLang: SpeechTarget = options.lang ?? "es-AR";
+  const preferRioplatense = options.preferRioplatense ?? true;
+  const gender = options.gender ?? getSavedCharacter() ?? "girl";
+  const rate = options.rate ?? 0.92;
+  const synthSupported = "speechSynthesis" in window;
+  const wasActive = synthSupported && (window.speechSynthesis.speaking || window.speechSynthesis.pending);
+
+  stopSpeaking();
+  const token = ++sequenceToken;
+
+  if (targetLang.startsWith("es")) {
+    void tryPlayNeuralTts(text, gender, rate, token, options.onEnd, options.onError).then((playedNeural) => {
+      if (!playedNeural && token === sequenceToken) {
+        speakViaWebSpeech(
+          text,
+          token,
+          { lang: targetLang, rate, preferRioplatense, gender, onEnd: options.onEnd, onError: options.onError },
+          false,
+        );
+      }
+    });
+    return true;
+  }
+
+  return speakViaWebSpeech(
+    text,
+    token,
+    { lang: targetLang, rate, preferRioplatense, gender, onEnd: options.onEnd, onError: options.onError },
+    wasActive,
+  );
+}
+
+export type RecognitionHandle = {
+  stop: () => void;
+};
+
+type BrowserSpeechRec = {
+  lang: string;
+  interimResults: boolean;
+  maxAlternatives: number;
+  onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+  onerror: (() => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+};
+
+export function isSpeechRecognitionSupported(): boolean {
+  if (typeof window === "undefined") return false;
+  const w = window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown };
+  return Boolean(w.SpeechRecognition || w.webkitSpeechRecognition);
+}
+
+export function startSpanishRecognition(options: {
+  lang?: string;
+  onResult: (transcript: string) => void;
+  onError?: () => void;
+  onEnd?: () => void;
+}): RecognitionHandle | null {
+  if (typeof window === "undefined") return null;
+  const w = window as unknown as {
+    SpeechRecognition?: new () => BrowserSpeechRec;
+    webkitSpeechRecognition?: new () => BrowserSpeechRec;
+  };
+  const Ctor = w.SpeechRecognition ?? w.webkitSpeechRecognition;
+  if (!Ctor) return null;
+
+  try {
+    const rec = new Ctor();
+    rec.lang = options.lang ?? "es-AR";
+    rec.interimResults = false;
+    rec.maxAlternatives = 2;
+    rec.onresult = (event) => {
+      const alt = event.results?.[0]?.[0]?.transcript?.trim();
+      if (alt) options.onResult(alt);
+    };
+    rec.onerror = () => options.onError?.();
+    rec.onend = () => options.onEnd?.();
+    rec.start();
+    return {
+      stop: () => {
+        try {
+          rec.stop();
+        } catch {
+          // Ignore double-stop
+        }
+      },
+    };
+  } catch {
+    options.onError?.();
+    return null;
+  }
+}
